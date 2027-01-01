@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "synthseed"
+version = "0.1.2"
+description = "Deterministic synthetic multilingual QA fixtures (JP/VI/EN)"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = []
+authors = [
+    {name = "koyama-gin"},
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/koyama-gin/synthseed"
+Repository = "https://github.com/koyama-gin/synthseed"
+Issues = "https://github.com/koyama-gin/synthseed/issues"
+
+[project.scripts]
+synthseed = "synthseed:main"
+
+[tool.setuptools]
+py-modules = ["synthseed"]

@@ -1,0 +1,29 @@
+name: Synthetic QA
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ['3.11', '3.12', '3.13']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run unittest suite
+        run: python -m unittest -v test_synthseed.py
+      - name: Verify editable/wheel CLI install & golden hash
+        run: |
+          python -m pip install --no-deps .
+          synthseed --version
+          python -c "import hashlib, subprocess; out = subprocess.check_output(['synthseed', '--seed', '42', '--locale', 'ja_JP', '--count', '14', '--edge-cases']); assert hashlib.sha256(out).hexdigest() == '6f353d3847417dade8ebd8ec50f5812cca1dab8078e100dfd11b7dab5d4ec13b'"
+      - name: Verify zipapp (.pyz) golden hash
+        run: |
+          python -c "import hashlib, shutil, subprocess, sys, tempfile, zipapp; from pathlib import Path; td = Path(tempfile.mkdtemp()); src = td / 'app'; src.mkdir(); shutil.copy('synthseed.py', src / '__main__.py'); pyz = td / 'synthseed.pyz'; zipapp.create_archive(src, pyz); out = subprocess.check_output([sys.executable, str(pyz), '--seed', '42', '--locale', 'ja_JP', '--count', '14', '--edge-cases']); assert hashlib.sha256(out).hexdigest() == '6f353d3847417dade8ebd8ec50f5812cca1dab8078e100dfd11b7dab5d4ec13b'"
