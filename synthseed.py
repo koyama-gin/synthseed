@@ -5,7 +5,6 @@ import errno
 import io
 import json
 import os
-import shutil
 import sys
 import tempfile
 
@@ -26,7 +25,7 @@ EDGES = ("ＡＢＣ１２３", "e\u0301", "か\u3099", "a\u0306\u0301", "👩\u2
 
 _LINK_UNSUPPORTED_ERRNOS = frozenset(
     getattr(errno, name)
-    for name in ("EOPNOTSUPP", "ENOTSUP", "EPERM", "EXDEV", "ENOSYS", "EMLINK", "EACCES")
+    for name in ("EOPNOTSUPP", "ENOTSUP", "EPERM", "EXDEV", "ENOSYS", "EMLINK")
     if hasattr(errno, name)
 )
 
@@ -124,34 +123,8 @@ def render(records, format="json"):
     return output.getvalue()
 
 
-def _unlink_if_same_inode(path, expected_stat):
-    """Best-effort unlink only if path still refers to the exact file we created."""
-    if expected_stat is None or expected_stat.st_ino == 0:
-        return
-    try:
-        current_stat = os.lstat(path)
-        if os.path.samestat(current_stat, expected_stat):
-            os.unlink(path)
-    except OSError:
-        pass
-
-
-def _copy_to_exclusive_output(src_path, dest_path):
-    """Fallback when os.link is unsupported: exclusive 'xb' write with inode-checked cleanup."""
-    created_stat = None
-    try:
-        with open(dest_path, "xb") as dst_stream:
-            created_stat = os.fstat(dst_stream.fileno())
-            with open(src_path, "rb") as src_stream:
-                shutil.copyfileobj(src_stream, dst_stream, length=65536)
-            dst_stream.flush()
-    except BaseException:
-        _unlink_if_same_inode(dest_path, created_stat)
-        raise
-
-
 def _write_output_no_clobber(records, dest_path, format="json"):
-    """Stream to a same-directory temp file, then publish no-clobber via os.link (or 'xb' fallback)."""
+    """Stream to a same-directory temp file, then publish no-clobber via os.link (fail-closed)."""
     if os.path.lexists(dest_path):
         raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dest_path)
     dest_dir = os.path.dirname(os.path.abspath(dest_path))
@@ -167,9 +140,12 @@ def _write_output_no_clobber(records, dest_path, format="json"):
             os.link(tmp_path, dest_path)
         except OSError as exc:
             if exc.errno in _LINK_UNSUPPORTED_ERRNOS and not os.path.lexists(dest_path):
-                _copy_to_exclusive_output(tmp_path, dest_path)
-            else:
-                raise
+                raise OSError(
+                    exc.errno,
+                    f"filesystem does not support no-clobber hard links (os.link) required for --output: {exc.strerror}",
+                    dest_path,
+                ) from exc
+            raise
     finally:
         if tmp_path is not None:
             try:
@@ -178,8 +154,25 @@ def _write_output_no_clobber(records, dest_path, format="json"):
                 pass
 
 
+def _is_broken_stdout_pipe(exc, using_stdout):
+    """Detect closed downstream stdout pipe on POSIX (EPIPE) and Windows UCRT (EINVAL / WinError 232, 109)."""
+    if not using_stdout:
+        return False
+    if isinstance(exc, BrokenPipeError):
+        return True
+    if not isinstance(exc, OSError):
+        return False
+    if getattr(exc, "winerror", None) in (109, 232):
+        return True
+    if exc.errno == errno.EPIPE:
+        return True
+    if os.name == "nt" and exc.errno == errno.EINVAL:
+        return True
+    return False
+
+
 def _silence_broken_stdout():
-    """Redirect stdout fd to os.devnull so Python shutdown does not print BrokenPipeError."""
+    """Redirect stdout fd to os.devnull so Python shutdown flush exits cleanly without code 120."""
     try:
         devnull = os.open(os.devnull, os.O_WRONLY)
         try:
@@ -197,23 +190,24 @@ def main(argv=None):
     parser.add_argument("--count", type=int, default=10)
     parser.add_argument("--edge-cases", action="store_true")
     parser.add_argument("--format", choices=("json", "csv"), default="json")
-    parser.add_argument("--output", help="Write exact UTF-8 to new file; refuse overwrite")
+    parser.add_argument("--output", help="Write exact UTF-8 to new file via no-clobber hard link; refuse overwrite")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args(argv)
     try:
         records = generate(args.seed, args.locale, args.count, args.edge_cases)
     except ValueError as e:
         parser.error(str(e))
+    using_stdout = not bool(args.output)
     try:
         if args.output:
             _write_output_no_clobber(records, args.output, args.format)
         else:
             write_records(records, sys.stdout.buffer, args.format)
             sys.stdout.buffer.flush()
-    except BrokenPipeError:
-        _silence_broken_stdout()
-        return 1
     except OSError as exc:
+        if _is_broken_stdout_pipe(exc, using_stdout):
+            _silence_broken_stdout()
+            return 1
         print(f"synthseed: output error: {exc}", file=sys.stderr)
         return 2
     return 0

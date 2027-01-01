@@ -197,11 +197,11 @@ class TestSynthSeed(unittest.TestCase):
             self.assertEqual(run_cli(["--count", "1", "--output", str(p)]).returncode, 2)
             self.assertEqual(run_cli(["--count", "1", "--output", str(p / "missing" / "a.json")]).returncode, 2)
 
-    def test_output_no_clobber_on_concurrent_creation_and_replacement(self):
+    def test_output_no_clobber_on_concurrent_creation_and_fail_closed_link(self):
         with tempfile.TemporaryDirectory() as folder:
             p = Path(folder)
 
-            # Case 1 (primary os.link path): another process creates dest WHILE write_records is streaming
+            # Case 1: another process creates dest WHILE write_records is streaming -> os.link refuses overwrite
             raced = p / "raced_link.json"
             sentinel = b"EXISTING-CONCURRENT-FILE-DO-NOT-TOUCH"
             orig_write = synthseed.write_records
@@ -218,49 +218,33 @@ class TestSynthSeed(unittest.TestCase):
             self.assertEqual(raced.read_bytes(), sentinel)
             self.assertEqual(list(p.glob(".synthseed-*.tmp")), [])
 
-            # Case 2 (fallback xb path when os.link unsupported): succeeds cleanly when dest does not exist
-            fb_ok = p / "fallback_ok.json"
-            expected = synthseed.render(synthseed.generate(42, "ja_JP", 2, True))
-            with mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "link unsupported")):
-                rc = synthseed.main(["--seed", "42", "--locale", "ja_JP", "--count", "2", "--edge-cases", "--output", str(fb_ok)])
-            self.assertEqual(rc, 0)
-            self.assertEqual(fb_ok.read_bytes(), expected)
+            # Case 2: filesystem without os.link support -> fail closed, never create/touch dest, clean temp file
+            unsupported = p / "unsupported_fs.json"
+            err_buf = io.StringIO()
+            with mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "Operation not supported")):
+                with mock.patch.object(sys, "stderr", err_buf):
+                    rc = synthseed.main(["--seed", "42", "--count", "2", "--output", str(unsupported)])
+            self.assertEqual(rc, 2)
+            self.assertFalse(unsupported.exists())
+            self.assertIn("os.link", err_buf.getvalue())
             self.assertEqual(list(p.glob(".synthseed-*.tmp")), [])
 
-            # Case 3 (fallback xb path TOCTOU protection): if dest is replaced externally before copy fails,
-            # inode mismatch MUST prevent cleanup from unlinking the replacement file!
-            fb_replaced = p / "fallback_replaced.json"
+            # Case 3: concurrent replacement + write failure -> dest is NEVER unlinked because only tmp_path is unlinked
+            replaced = p / "concurrent_replace.json"
             replacement_bytes = b"REPLACED-BY-ANOTHER-PROCESS"
 
-            def replace_dest_and_fail(src_stream, dst_stream, length=65536):
-                # Simulate external rename-over-dest while our fallback write is open
-                other = p / "other_actor.json"
-                other.write_bytes(replacement_bytes)
-                os.replace(other, fb_replaced)
+            def create_dest_and_fail(records, stream, fmt="json"):
+                stream.write(b'[{"partial":true')
+                stream.flush()
+                replaced.write_bytes(replacement_bytes)
                 raise OSError(errno.EIO, "simulated write failure")
 
-            with mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "link unsupported")):
-                with mock.patch.object(synthseed.shutil, "copyfileobj", side_effect=replace_dest_and_fail):
-                    with mock.patch.object(sys, "stderr", io.StringIO()):
-                        rc = synthseed.main(["--seed", "42", "--count", "2", "--output", str(fb_replaced)])
+            with mock.patch.object(synthseed, "write_records", side_effect=create_dest_and_fail):
+                with mock.patch.object(sys, "stderr", io.StringIO()):
+                    rc = synthseed.main(["--seed", "42", "--count", "2", "--output", str(replaced)])
             self.assertEqual(rc, 2)
-            self.assertTrue(fb_replaced.exists(), "replacement file must NOT be unlinked on inode mismatch")
-            self.assertEqual(fb_replaced.read_bytes(), replacement_bytes)
-            self.assertEqual(list(p.glob(".synthseed-*.tmp")), [])
-
-            # Case 4 (fallback xb path normal failure without external replacement): partial file IS cleaned up
-            fb_clean = p / "fallback_clean.json"
-            def fail_copy(src_stream, dst_stream, length=65536):
-                dst_stream.write(b"partial")
-                dst_stream.flush()
-                raise OSError(errno.ENOSPC, "disk full")
-
-            with mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "link unsupported")):
-                with mock.patch.object(synthseed.shutil, "copyfileobj", side_effect=fail_copy):
-                    with mock.patch.object(sys, "stderr", io.StringIO()):
-                        rc = synthseed.main(["--seed", "42", "--count", "2", "--output", str(fb_clean)])
-            self.assertEqual(rc, 2)
-            self.assertFalse(fb_clean.exists(), "same-inode partial file should be cleaned up")
+            self.assertTrue(replaced.exists())
+            self.assertEqual(replaced.read_bytes(), replacement_bytes)
             self.assertEqual(list(p.glob(".synthseed-*.tmp")), [])
 
     def test_broken_pipe_clean_exit(self):
@@ -276,6 +260,41 @@ class TestSynthSeed(unittest.TestCase):
         rc = proc.wait(timeout=15)
         self.assertEqual(rc, 1)
         self.assertEqual(stderr, "")
+
+    def test_broken_pipe_windows_oserror_simulation(self):
+        # Windows UCRT raises OSError(errno.EINVAL) or WinError 232/109 on closed stdout pipe
+        class WinPipeError(OSError):
+            def __init__(self, err, winerror):
+                super().__init__(err, "pipe closed")
+                self.winerror = winerror
+
+        for label, exc, fake_os in (
+            ("win_einval", OSError(errno.EINVAL, "Invalid argument"), "nt"),
+            ("win_error_no_data", WinPipeError(errno.EINVAL, 232), "nt"),
+            ("win_error_broken_pipe", WinPipeError(errno.EPIPE, 109), "nt"),
+            ("posix_epipe", OSError(errno.EPIPE, "Broken pipe"), "posix"),
+        ):
+            with self.subTest(case=label):
+                err_buf = io.StringIO()
+                with mock.patch.object(synthseed.os, "name", fake_os), \
+                     mock.patch.object(synthseed, "write_records", side_effect=exc), \
+                     mock.patch.object(synthseed, "_silence_broken_stdout") as silence_mock, \
+                     mock.patch.object(sys, "stderr", err_buf):
+                    rc = synthseed.main(["--seed", "42", "--count", "1"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(err_buf.getvalue(), "")
+                silence_mock.assert_called_once()
+
+        # EINVAL on --output (not stdout) must NOT be treated as broken pipe
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "einval_out.json"
+            err_buf = io.StringIO()
+            with mock.patch.object(synthseed.os, "name", "nt"), \
+                 mock.patch.object(synthseed, "_write_output_no_clobber", side_effect=OSError(errno.EINVAL, "Invalid argument")), \
+                 mock.patch.object(sys, "stderr", err_buf):
+                rc = synthseed.main(["--seed", "42", "--count", "1", "--output", str(out)])
+            self.assertEqual(rc, 2)
+            self.assertIn("output error", err_buf.getvalue())
 
     def test_examples_fixtures_match_exact_bytes(self):
         fixtures = ROOT / "examples" / "fixtures"
